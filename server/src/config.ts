@@ -1,6 +1,6 @@
 export const config = {
     port: Number(process.env.PORT ?? 3000),
-    databaseUrl: process.env.DATABASE_URL ?? 'postgres://hookbox:hookbox@localhost:5432/hookbox',
+    databaseUrl: process.env.DATABASE_URL ?? 'postgres://hookbox:hookbox@localhost:5439/hookbox',
     publicUrl: process.env.PUBLIC_URL ?? 'http://localhost:3000',
     isProd: process.env.NODE_ENV === 'production',
     github: {

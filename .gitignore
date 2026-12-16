@@ -1,0 +1,23 @@
+# dependencies and build output
+node_modules
+dist
+
+# secrets and local config
+.env
+.env.*
+!.env.example
+
+# editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# logs and test output
+*.log
+coverage/
+test-results/
+playwright-report/
+
+# tutorial leftovers
+cookies.txt

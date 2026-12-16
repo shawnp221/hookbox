@@ -1,0 +1,29 @@
+import { randomBytes } from 'node:crypto';
+import { pool } from './db.js';
+
+export type Endpoint = { id: number; token: string; owner_id: number | null; expires_at: Date };
+
+export const newToken = () => randomBytes(16).toString('base64url'); // 128 bits of entropy
+
+export async function createEndpoint(ownerId: number | null, ip: string, lifetimeHours: number): Promise<Endpoint> {
+    const { rows } = await pool.query(
+        `INSERT INTO endpoints (token, owner_id, creator_ip, expires_at)
+     VALUES ($1, $2, $3, now() + make_interval(hours => $4))
+     RETURNING id, token, owner_id, expires_at`,
+        [newToken(), ownerId, ip, lifetimeHours],
+    );
+    return rows[0];
+}
+
+// Expiry is enforced here, on every read, not only by the cleanup job.
+export async function findActiveEndpoint(token: string): Promise<Endpoint | null> {
+    const { rows } = await pool.query(
+        'SELECT id, token, owner_id, expires_at FROM endpoints WHERE token = $1 AND expires_at > now()',
+        [token],
+    );
+    return rows[0] ?? null;
+}
+
+// Anonymous endpoints are readable by anyone holding the URL; owned ones only by the owner.
+export const canAccess = (ep: Endpoint, userId: number | null) =>
+    ep.owner_id === null || ep.owner_id === userId;

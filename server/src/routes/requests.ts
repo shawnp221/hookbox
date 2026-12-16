@@ -1,0 +1,79 @@
+import type { FastifyPluginAsync } from 'fastify';
+import { pool } from '../db.js';
+import { canAccess, findActiveEndpoint } from '../endpoints.js';
+
+function decodeText(buf: Buffer): string | null {
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { return null; }
+}
+
+export const requestRoutes: FastifyPluginAsync = async (app) => {
+    app.get('/endpoints/:token/requests', {
+        schema: {
+            summary: 'List captured requests, newest first, cursor paginated',
+            tags: ['requests'],
+            querystring: {
+                type: 'object',
+                properties: {
+                    limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+                    before: { type: 'integer', minimum: 1 },
+                    method: { type: 'string', maxLength: 10 },
+                    q: { type: 'string', maxLength: 200 },
+                },
+            },
+        },
+    }, async (req, reply) => {
+        const { token } = req.params as { token: string };
+        const { limit = 50, before, method, q } = req.query as {
+            limit?: number; before?: number; method?: string; q?: string;
+        };
+        const ep = await findActiveEndpoint(token);
+        if (!ep || !canAccess(ep, null)) return reply.code(404).send({ error: 'not_found' });
+
+        const { rows } = await pool.query(
+            `SELECT id, method, path, content_type, received_at, octet_length(body) AS size
+         FROM captured_requests
+        WHERE endpoint_id = $1
+          AND ($2::bigint IS NULL OR id < $2)
+          AND ($3::text IS NULL OR method = $3)
+          AND ($4::text IS NULL OR strpos(
+                lower(path || ' ' || headers::text || ' ' || encode(body, 'escape')), lower($4)) > 0)
+        ORDER BY id DESC
+        LIMIT $5`,
+            [ep.id, before ?? null, method?.toUpperCase() ?? null, q ?? null, limit + 1],
+        );
+        const hasMore = rows.length > limit;
+        const items = hasMore ? rows.slice(0, limit) : rows;
+        return { items, next_cursor: hasMore ? items[items.length - 1].id : null };
+    });
+
+    app.get('/endpoints/:token/requests/:id', {
+        schema: {
+            summary: 'Get one captured request in full',
+            tags: ['requests'],
+            params: { type: 'object', properties: { id: { type: 'integer' } } },
+        },
+    }, async (req, reply) => {
+        const { token, id } = req.params as { token: string; id: number };
+        const ep = await findActiveEndpoint(token);
+        if (!ep || !canAccess(ep, null)) return reply.code(404).send({ error: 'not_found' });
+
+        const { rows } = await pool.query(
+            `SELECT id, method, path, query, headers, body, content_type, source_ip, received_at
+         FROM captured_requests WHERE id = $1 AND endpoint_id = $2`, // both conditions matter
+            [id, ep.id],
+        );
+        if (!rows[0]) return reply.code(404).send({ error: 'not_found' });
+        const { body, ...rest } = rows[0];
+        return { ...rest, size: body.length, body_text: decodeText(body), body_base64: body.toString('base64') };
+    });
+
+    app.delete('/endpoints/:token/requests/:id', {
+        schema: { summary: 'Delete one captured request', tags: ['requests'], params: { type: 'object', properties: { id: { type: 'integer' } } } },
+    }, async (req, reply) => {
+        const { token, id } = req.params as { token: string; id: number };
+        const ep = await findActiveEndpoint(token);
+        if (!ep || !canAccess(ep, null)) return reply.code(404).send({ error: 'not_found' });
+        await pool.query('DELETE FROM captured_requests WHERE id = $1 AND endpoint_id = $2', [id, ep.id]);
+        return reply.code(204).send();
+    });
+};

@@ -7,6 +7,7 @@ import { endpointRoutes } from './routes/endpoints.js';
 import { captureRoutes } from './routes/capture.js';
 import { requestRoutes} from "./routes/requests.js";
 import { streamRoutes} from "./routes/stream.js";
+import { authRoutes} from "./routes/auth.js";
 
 export async function buildApp() {
     const app = Fastify({ logger: process.env.NODE_ENV !== 'test', trustProxy: true });
@@ -17,6 +18,7 @@ export async function buildApp() {
     await app.register(captureRoutes);
     await app.register(requestRoutes, { prefix: '/api' });
     await app.register(streamRoutes, { prefix: '/api' });
+    await app.register(authRoutes);
 
     app.get('/healthz', async () => {
         await pool.query('SELECT 1');

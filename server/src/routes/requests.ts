@@ -1,6 +1,6 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { pool } from '../db.js';
-import { canAccess, findActiveEndpoint } from '../endpoints.js';
+import { authorize } from '../endpoints.js';
 
 function decodeText(buf: Buffer): string | null {
     try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { return null; }
@@ -26,8 +26,9 @@ export const requestRoutes: FastifyPluginAsync = async (app) => {
         const { limit = 50, before, method, q } = req.query as {
             limit?: number; before?: number; method?: string; q?: string;
         };
-        const ep = await findActiveEndpoint(token);
-        if (!ep || !canAccess(ep, null)) return reply.code(404).send({ error: 'not_found' });
+        const auth = await authorize(req, token);
+        if (!auth) return reply.code(404).send({ error: 'not_found' });
+        const { ep } = auth;
 
         const { rows } = await pool.query(
             `SELECT id, method, path, content_type, received_at, octet_length(body) AS size
@@ -54,8 +55,9 @@ export const requestRoutes: FastifyPluginAsync = async (app) => {
         },
     }, async (req, reply) => {
         const { token, id } = req.params as { token: string; id: number };
-        const ep = await findActiveEndpoint(token);
-        if (!ep || !canAccess(ep, null)) return reply.code(404).send({ error: 'not_found' });
+        const auth = await authorize(req, token);
+        if (!auth) return reply.code(404).send({ error: 'not_found' });
+        const { ep } = auth;
 
         const { rows } = await pool.query(
             `SELECT id, method, path, query, headers, body, content_type, source_ip, received_at
@@ -68,11 +70,17 @@ export const requestRoutes: FastifyPluginAsync = async (app) => {
     });
 
     app.delete('/endpoints/:token/requests/:id', {
-        schema: { summary: 'Delete one captured request', tags: ['requests'], params: { type: 'object', properties: { id: { type: 'integer' } } } },
+        schema: {
+            summary: 'Delete one captured request',
+            tags: ['requests'],
+            params: { type: 'object', properties: { id: { type: 'integer' } } },
+        },
     }, async (req, reply) => {
         const { token, id } = req.params as { token: string; id: number };
-        const ep = await findActiveEndpoint(token);
-        if (!ep || !canAccess(ep, null)) return reply.code(404).send({ error: 'not_found' });
+        const auth = await authorize(req, token);
+        if (!auth) return reply.code(404).send({ error: 'not_found' });
+        const { ep } = auth;
+
         await pool.query('DELETE FROM captured_requests WHERE id = $1 AND endpoint_id = $2', [id, ep.id]);
         return reply.code(204).send();
     });

@@ -1,7 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import type { ServerResponse } from 'node:http';
 import { pool } from '../db.js';
-import { canAccess, findActiveEndpoint } from '../endpoints.js';
+import {authorize, canAccess, findActiveEndpoint} from '../endpoints.js';
 import { subscribe, type CapturedEvent } from '../bus.js';
 
 const openStreams = new Set<ServerResponse>();
@@ -24,8 +24,10 @@ export const streamRoutes: FastifyPluginAsync = async (app) => {
     app.get('/endpoints/:token/stream', {
         schema: { summary: 'Live feed (Server-Sent Events)', tags: ['requests'] },
     }, async (req, reply) => {
-        const ep = await findActiveEndpoint((req.params as { token: string }).token);
-        if (!ep || !canAccess(ep, null)) return reply.code(404).send({ error: 'not_found' });
+        const { token } = req.params as { token: string };
+        const auth = await authorize(req, token);
+        if (!auth) return reply.code(404).send({ error: 'not_found' });
+        const { ep } = auth;
 
         reply.hijack(); // we write the raw response ourselves from here on
         const res = reply.raw;

@@ -1,5 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { pool } from './db.js';
+import type { FastifyRequest } from 'fastify';
+import { getUser } from './auth.js';
 
 export type Endpoint = { id: number; token: string; owner_id: number | null; expires_at: Date };
 
@@ -27,3 +29,9 @@ export async function findActiveEndpoint(token: string): Promise<Endpoint | null
 // Anonymous endpoints are readable by anyone holding the URL; owned ones only by the owner.
 export const canAccess = (ep: Endpoint, userId: number | null) =>
     ep.owner_id === null || ep.owner_id === userId;
+
+export async function authorize(req: FastifyRequest, token: string) {
+    const ep = await findActiveEndpoint(token);
+    const user = await getUser(req);
+    return ep && canAccess(ep, user?.id ?? null) ? { ep, user } : null;
+}

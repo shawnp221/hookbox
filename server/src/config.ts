@@ -9,8 +9,11 @@ export const config = {
     },
     limits: {
         maxBodyBytes: 256 * 1024,
-        anon: { lifetimeHours: 24, maxRequests: 200, capturePerMin: 60, maxEndpointsPerIp: 3 },
-        user: { lifetimeHours: 24 * 7, maxRequests: 1000, capturePerMin: 300, maxEndpoints: 20 },
+        ipFloodPerMin: Number(process.env.IP_FLOOD_PER_MIN ?? 600),
+        anon: { lifetimeHours: 24, maxRequests: 200, maxEndpointsPerIp: 3,
+            capturePerMin: Number(process.env.ANON_CAPTURE_PER_MIN ?? 60) },
+        user: { lifetimeHours: 24 * 7, maxRequests: 1000, maxEndpoints: 20,
+            capturePerMin: Number(process.env.USER_CAPTURE_PER_MIN ?? 300) },
         replayPerMin: 10,
     },
 };

@@ -10,27 +10,35 @@ export default function App() {
 }
 
 function Landing() {
-  const [busy, setBusy] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
-  useEffect(() => { getMe().then((r) => setUser(r.user)); }, []);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [user, setUser] = useState<User | null>(null);
+    useEffect(() => { getMe().then((r) => setUser(r.user)); }, []);
 
-  async function start() {
-    setBusy(true);
-    const ep = await createEndpoint();
-    location.href = `/e/${ep.token}`;
-  }
+    async function start() {
+        setBusy(true);
+        setError('');
+        try {
+            const ep = await createEndpoint();
+            location.href = `/e/${ep.token}`;
+        } catch {
+            setError('Endpoint limit reached. Delete one or sign in for more.');
+            setBusy(false);
+        }
+    }
 
-  return (
-      <main>
-        <h1>Hookbox</h1>
-        <p>Get a URL. Point a webhook at it. Watch requests arrive live.</p>
-        <button onClick={start} disabled={busy}>Create endpoint</button>
-        {user
-            ? <p>Signed in as {user.login}</p>
-            : <p><a href="/auth/github">Sign in with GitHub</a> to keep endpoints for 7 days.</p>}
-        <p><small>Captured payloads may contain secrets. Anonymous endpoints are deleted after 24 hours.</small></p>
-      </main>
-  );
+    return (
+        <main>
+            <h1>Hookbox</h1>
+            <p>Get a URL. Point a webhook at it. Watch requests arrive live.</p>
+            <button onClick={start} disabled={busy}>Create endpoint</button>
+            {error && <p role="alert">{error}</p>}
+            {user
+                ? <p>Signed in as {user.login}</p>
+                : <p><a href="/auth/github">Sign in with GitHub</a> to keep endpoints for 7 days.</p>}
+            <p><small>Captured payloads may contain secrets. Anonymous endpoints are deleted after 24 hours.</small></p>
+        </main>
+    );
 }
 
 function EndpointPage({ token }: { token: string }) {

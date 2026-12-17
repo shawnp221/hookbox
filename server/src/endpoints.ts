@@ -35,3 +35,10 @@ export async function authorize(req: FastifyRequest, token: string) {
     const user = await getUser(req);
     return ep && canAccess(ep, user?.id ?? null) ? { ep, user } : null;
 }
+
+export async function countActive(by: { ownerId: number } | { ip: string }): Promise<number> {
+    const { rows } = 'ownerId' in by
+        ? await pool.query('SELECT count(*) AS n FROM endpoints WHERE owner_id = $1 AND expires_at > now()', [by.ownerId])
+        : await pool.query('SELECT count(*) AS n FROM endpoints WHERE creator_ip = $1 AND owner_id IS NULL AND expires_at > now()', [by.ip]);
+    return rows[0].n;
+}

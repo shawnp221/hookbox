@@ -46,8 +46,9 @@ describe('capture', () => {
     it('rate limits a noisy endpoint', async () => {
         const ep = await createEndpoint(null, 'test', 24);
         const limit = config.limits.anon.capturePerMin;
-        const results = [];
-        for (let i = 0; i < limit + 5; i++) results.push(await post(ep.token, 'x'));
+        const results = await Promise.all(
+            Array.from({ length: limit + 5 }, () => post(ep.token, 'x')),
+        );
         const limited = results.filter((r) => r.statusCode === 429);
         expect(limited.length).toBe(5);
         expect(limited[0].headers['retry-after']).toBeDefined();

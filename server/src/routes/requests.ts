@@ -1,6 +1,9 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { pool } from '../db.js';
 import { authorize } from '../endpoints.js';
+import {hit} from "../ratelimit.js";
+import {config} from "../config.js";
+import {replay} from "../replay.js";
 
 function decodeText(buf: Buffer): string | null {
     try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { return null; }
@@ -83,5 +86,40 @@ export const requestRoutes: FastifyPluginAsync = async (app) => {
 
         await pool.query('DELETE FROM captured_requests WHERE id = $1 AND endpoint_id = $2', [id, ep.id]);
         return reply.code(204).send();
+    });
+
+
+    app.post('/endpoints/:token/requests/:id/replay', {
+        schema: {
+            summary: 'Replay a captured request to a public URL (signed-in only)',
+            tags: ['requests'],
+            params: { type: 'object', properties: { id: { type: 'integer' } } },
+            body: {
+                type: 'object', required: ['url'], additionalProperties: false,
+                properties: { url: { type: 'string', maxLength: 2048 } },
+            },
+        },
+    }, async (req, reply) => {
+        const { token, id } = req.params as { token: string; id: number };
+        const auth = await authorize(req, token);
+        if (!auth) return reply.code(404).send({ error: 'not_found' });
+        if (!auth.user) return reply.code(401).send({ error: 'sign_in_required' });
+
+        const rl = hit(`replay:${auth.user.id}`, config.limits.replayPerMin);
+        if (!rl.allowed) return reply.code(429).header('Retry-After', String(rl.retryAfter)).send({ error: 'rate_limited' });
+
+        const { rows } = await pool.query(
+            'SELECT method, headers, body FROM captured_requests WHERE id = $1 AND endpoint_id = $2',
+            [id, auth.ep.id],
+        );
+        if (!rows[0]) return reply.code(404).send({ error: 'not_found' });
+
+        try {
+            return await replay((req.body as { url: string }).url, rows[0]);
+        } catch (err) {
+            const known = ['invalid_url', 'scheme_not_allowed', 'blocked_address'];
+            const code = known.find((k) => String((err as Error).message).includes(k)) ?? 'request_failed';
+            return reply.code(400).send({ error: code });
+        }
     });
 };

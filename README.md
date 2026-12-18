@@ -1,12 +1,12 @@
 # Hookbox
 
-A tiny webhook inspector. You get a unique public URL, point any service at it (Stripe, GitHub, your own code), and Hookbox records every request it receives so you can see exactly what was sent, live, in your browser.
+A tiny webhook inspector. You get a unique public URL, point any service at it (Stripe, GitHub, your own code), and Hookbox records every request it receives so you can see exactly what was sent, live, in your browser. You can search it, replay it, and forward it to your own machine.
 
-> **Status: work in progress.** The core product works end to end: create an endpoint, capture requests byte for byte, watch them arrive live in a React UI, sign in with GitHub for longer retention, and rely on rate limits, caps, and automatic expiry. Request replay (with SSRF protection), tests, observability, and deployment are next. See the [roadmap](#roadmap).
+> **Status: work in progress.** The product is feature complete and tested: capture, live feed, React UI, GitHub sign-in, rate limits, automatic expiry, SSRF-protected replay, an automated test suite, and a load test. Observability, graceful shutdown, and deployment are next. See the [roadmap](#roadmap).
 
 ## Why this exists
 
-Debugging a webhook integration is awkward: the sender is a third party, your own server may not be deployed yet, and logs rarely show the raw request. Hookbox is a disposable receiver that stores the full request (method, headers, query, and the **exact body bytes**) so you can inspect it afterward or watch it arrive.
+Debugging a webhook integration is awkward: the sender is a third party, your own server may not be deployed yet, and logs rarely show the raw request. Hookbox is a disposable receiver that stores the full request (method, headers, query, and the **exact body bytes**) so you can inspect it afterward, watch it arrive, or send it again.
 
 ## Features
 
@@ -15,7 +15,39 @@ Debugging a webhook integration is awkward: the sender is a third party, your ow
 - Live feed over Server-Sent Events, with automatic catch-up after a dropped connection
 - Search, method filter, and cursor-paginated history, with JSON pretty-printing in the UI
 - Anonymous use with no signup (24-hour endpoints), or GitHub sign-in for 7-day endpoints
+- Replay a captured request to any public URL, with SSRF protection
+- A small CLI that forwards captured requests to a server on your own machine
 - Rate limits, storage caps, and automatic cleanup of expired data
+
+## Performance
+
+Measured with [k6](https://k6.io) against the compiled server on a development laptop (Windows, Postgres in Docker on the same machine). Two tests answer two different questions.
+
+**1. Does it meet the spec target?** A steady 100 captures per second for 30 seconds:
+
+| Metric | Result | Spec target |
+|---|---|---|
+| Sustained throughput | **100 captures per second** (3,001 requests in 30 s) | 100 per second |
+| p95 latency | **10.07 ms** | under 100 ms |
+| Average / median latency | 6.83 ms / 6.51 ms | |
+| Slowest request | 44.1 ms | |
+| Errors | 0 failed, 100% returned `200` | |
+| Virtual users needed | 1 to 2 (of 20 allowed) | |
+
+p95 is about a tenth of the allowed budget, so the target is met with a wide margin.
+
+**2. How much headroom is there?** 50 virtual users sending as fast as possible for 30 seconds:
+
+| Metric | Result |
+|---|---|
+| Peak throughput | **about 850 captures per second** (25,539 requests) |
+| p95 latency | 86 ms |
+| Average / median latency | 59 ms / 63 ms |
+| Errors | 0 failed, 100% returned `200` |
+
+This run saturates the server, so its latency mostly reflects requests queueing at roughly 8x the target load. It shows headroom, not typical latency.
+
+Caveats: both runs use one anonymous endpoint, a small JSON body, a single server instance, and a load generator sharing the machine, so treat the numbers as a local baseline rather than a production guarantee. Rate limits were raised for the runs (see [Load test](#load-test)).
 
 ## Try it
 
@@ -68,7 +100,7 @@ It should display as literal text, and no alert should fire.
 
 ### Optional: GitHub sign-in
 
-Sign-in is optional locally. Without it everything above still works anonymously.
+Sign-in is optional locally. Without it everything above still works anonymously. Replay requires sign-in.
 
 1. On GitHub, go to **Settings, Developer settings, OAuth Apps, New OAuth App**.
 2. Homepage URL: `http://localhost:5173`. Authorization callback URL: `http://localhost:5173/auth/github/callback`.
@@ -83,6 +115,17 @@ npm run dev
 
 Always start the login from port 5173, not 3000. Never put the client secret in a committed file.
 
+### Forward captures to your own machine
+
+The server cannot reach your laptop, so a small client-side script streams captures from Hookbox and forwards them to a local server. It works for **anonymous** endpoints only.
+
+```bash
+cd server
+npx tsx cli/listen.ts <token> http://localhost:4000 http://localhost:3000
+```
+
+The arguments are the endpoint token, the local URL to forward to, and the Hookbox address (optional, default `http://localhost:3000`). It prints `Listening on ...`, forwards each captured request with its method, path, and raw body, reports failures if your local server is down, and reconnects if the stream drops.
+
 ## How it works
 
 ```
@@ -90,7 +133,7 @@ Always start the login from port 5173, not 3000. Never put the client secret in 
         |                                       |
         | POST /h/<token>/...                   | GET /api/endpoints/<token>/requests
         |                                       | GET /api/endpoints/<token>/stream  (live)
-        |                                       | GET /auth/github, /api/me
+        |                                       | POST .../requests/<id>/replay
         v                                       v
  +------------------------------------------------------------+
  |                   Fastify server (Node)                    |
@@ -98,10 +141,10 @@ Always start the login from port 5173, not 3000. Never put the client secret in 
  |  Capture route (public)         API routes (owner checks)  |
  |   1. body > 256 KB?  -> 413     list / detail / delete     |
  |   2. IP flooding?    -> 429     live stream (SSE)          |
- |   3. token valid?    -> 404     create / manage endpoints  |
- |   4. endpoint rate?  -> 429     GitHub OAuth, sessions     |
- |   5. INSERT into Postgres                                  |
- |   6. publish event on bus  -->  stream subscribers         |
+ |   3. token valid?    -> 404     replay (signed-in, SSRF-   |
+ |   4. endpoint rate?  -> 429       protected outbound call) |
+ |   5. INSERT into Postgres       create / manage endpoints  |
+ |   6. publish event on bus       GitHub OAuth, sessions     |
  |   7. trim old rows (async)                                 |
  |   8. reply 200 "OK"                                        |
  +----------------------------+-------------------------------+
@@ -112,7 +155,7 @@ Always start the login from port 5173, not 3000. Never put the client secret in 
               cleanup job: deletes expired endpoints
 ```
 
-The capture path is deliberately short. Webhook senders retry or give up on slow responses, so the handler does the minimum and acknowledges. Browsing, streaming, and housekeeping all happen elsewhere.
+The capture path is deliberately short. Webhook senders retry or give up on slow responses, so the handler does the minimum and acknowledges. Browsing, streaming, replay, and housekeeping all happen elsewhere.
 
 ### What a capture records
 
@@ -141,12 +184,33 @@ The list API uses a **cursor**, not page numbers. Each response includes `next_c
 
 ### How access works
 
-| Endpoint type | Who can read it | Who can send to it |
-|---|---|---|
-| **Anonymous** (created signed out) | Anyone who has the URL | Anyone |
-| **Owned** (created signed in) | Only the owner | Anyone |
+| Endpoint type | Who can read it | Who can send to it | Who can replay from it |
+|---|---|---|---|
+| **Anonymous** (created signed out) | Anyone who has the URL | Anyone | Any signed-in user |
+| **Owned** (created signed in) | Only the owner | Anyone | The owner |
 
 Sending to a capture URL never requires login, because third-party services cannot log in. Anyone who isn't allowed to read an endpoint gets `404`, never `403`, so the API doesn't reveal which tokens exist. All of this goes through a single `authorize()` function that every route uses.
+
+### How replay works, and why it is dangerous
+
+Replay makes **the server** send an HTTP request to a URL chosen by a user. That is a classic server-side request forgery (SSRF) risk: an attacker could aim it at `http://169.254.169.254/` (the cloud metadata service that hands out credentials), at `localhost`, or at an internal admin panel, and the server would reach them from inside your network. Each defense below closes a specific bypass.
+
+| Defense | What it stops |
+|---|---|
+| Only `http:` and `https:` are allowed | `file:`, `ftp:`, `javascript:`, and similar schemes |
+| URLs are parsed with the WHATWG `URL` class before any check | Encoded tricks: `http://2130706433/` and `http://0x7f.1/` both normalize to `127.0.0.1` and are blocked |
+| IP literals in the URL are checked directly | Literals skip DNS, so the DNS check alone would never see them |
+| `localhost`, `*.localhost`, and `*.internal` hostnames are rejected | Obvious internal names |
+| **Our own DNS lookup runs at connect time and the connection uses the address it vetted** | **DNS rebinding**, where a hostname returns a public IP for validation and a private one for the real connection |
+| A host is rejected if **any** address it resolves to is private | Hosts that return a mix of public and private records |
+| Redirects are never followed | A public URL answering `302 Location: http://169.254.169.254/` |
+| 5 s connect timeout, 10 s header and body timeouts, 1 MB response cap | Slow or huge responses tying up the server |
+| Replay requires sign-in and is limited to 10 per minute per user | Anonymous abuse and scanning |
+| Errors return only fixed codes (`invalid_url`, `scheme_not_allowed`, `blocked_address`, `request_failed`) | Using the endpoint as an oracle to probe networks |
+
+Blocked ranges include `0.0.0.0/8`, `10/8`, `127/8`, `169.254/16`, `172.16/12`, `192.168/16`, `100.64/10`, multicast and reserved space, IPv6 loopback, unique-local, link-local, and IPv4-mapped IPv6 addresses.
+
+Replay sends the stored method, headers (minus `host`, `content-length`, `connection`, `transfer-encoding`, `x-forwarded-for`, and `x-forwarded-proto`), and the exact stored body bytes. It returns the target's status, whether the response was truncated, and the first 4,096 characters of the body. Replaying to `localhost` is deliberately unsupported on the server, because it would hit the server itself. The CLI forwarder covers that case from your own machine.
 
 ### Limits and abuse protection
 
@@ -159,6 +223,7 @@ The capture URL is public and writes to the database, so several layers protect 
 | Per-endpoint rate limit | 60 per minute (anonymous) or 300 per minute (owned), `429` with `Retry-After` |
 | Rolling storage cap | Only the newest 200 (anonymous) or 1,000 (owned) requests are kept per endpoint |
 | Endpoint caps | 3 active anonymous endpoints per IP, 20 per signed-in account, plus 10 creations per minute per IP |
+| Replay limit | 10 per minute per signed-in user |
 | Expiry | Expired endpoints stop working immediately and are physically deleted by a background job |
 
 ## API reference
@@ -175,6 +240,7 @@ Interactive OpenAPI docs are served at <http://localhost:3000/docs>.
 | `GET /api/endpoints/:token/requests` | `{ items, next_cursor }` |
 | `GET /api/endpoints/:token/requests/:id` | The full request, or `404` |
 | `DELETE /api/endpoints/:token/requests/:id` | `204`, or `404` |
+| `POST /api/endpoints/:token/requests/:id/replay` | Body `{ "url": "https://..." }`. Returns `{ status, truncated, body_preview }`. Signed-in only |
 | `GET /api/endpoints/:token/stream` | SSE stream of new requests |
 | `GET /auth/github` | Starts GitHub login |
 | `GET /auth/github/callback` | Finishes login and sets the session cookie |
@@ -212,6 +278,9 @@ To replay what you missed, reconnect with a lower id: `curl -N -H 'Last-Event-ID
 | Rate limited | `429` with `{"error":"rate_limited"}` and a `Retry-After` header |
 | Endpoint cap reached | `429` with `{"error":"endpoint_limit","limit":N}` |
 | Not signed in (`/api/my/endpoints`) | `401` |
+| Replay without sign-in (on a readable endpoint) | `401` with `{"error":"sign_in_required"}` |
+| Replay refused or failed | `400` with `invalid_url`, `scheme_not_allowed`, `blocked_address`, or `request_failed` |
+| Invalid path or query parameters | `400` with a validation message |
 
 ## Limits summary
 
@@ -222,7 +291,59 @@ To replay what you missed, reconnect with a lower id: `curl -N -H 'Last-Event-ID
 | Stored requests per endpoint | 200 (oldest roll off) | 1,000 |
 | Capture rate | 60 per minute per endpoint | 300 per minute per endpoint |
 | Active endpoints | 3 per IP | 20 per account |
+| Replay | not available | 10 per minute, 10 s timeout, 1 MB response cap |
 | List page size | 100 max | 100 max |
+
+## Testing
+
+```bash
+cd server
+npm test
+```
+
+The suite uses [Vitest](https://vitest.dev) and runs against a real Postgres (the Docker one locally, a service container in CI), because mocks would never catch a wrong index, a bad cascade, or a migration mistake. Migrations are applied automatically before the tests start, and Fastify's in-process `inject()` runs full requests without opening a port.
+
+| Test file | What it proves |
+|---|---|
+| `src/replay.test.ts` | Unit tests for the SSRF validator: private IPv4 and IPv6 ranges (including IPv4-mapped forms), bad schemes, decimal and hex IP tricks, garbage input, and that a public URL is accepted |
+| `src/app.test.ts` | Integration tests: the exact request bytes are stored; unknown and expired tokens return `404`; oversized bodies return `413`; rate limits return `429` with `Retry-After`; only the newest `maxRequests` rows are kept; pagination has no duplicates when new data arrives mid-browse; one endpoint's URL cannot read another's requests; owned endpoints are hidden from strangers but still accept captures; the cleanup job deletes expired endpoints and their requests |
+| `web/e2e/live.spec.ts` | One Playwright end-to-end test: create an endpoint in the browser, send a request, and see it appear live |
+
+Run the end-to-end test with both dev servers running:
+
+```bash
+cd web
+npx playwright install chromium     # first time only
+npx playwright test
+```
+
+### Load test
+
+The k6 script `loadtest.js` at the repo root posts a small JSON body at a **constant 100 requests per second** for 30 seconds and fails if p95 latency exceeds 100 ms, which is the spec target. Rate limits would reject nearly everything, so run the compiled server with them raised (the limits are environment-overridable for exactly this reason):
+
+```bash
+# terminal 1: server with raised limits
+cd server
+export ANON_CAPTURE_PER_MIN=1000000 IP_FLOOD_PER_MIN=1000000
+npm run build && npm start
+
+# terminal 2: from the repo root
+TOKEN=$(curl -s -X POST localhost:3000/api/endpoints | jq -r .token)
+k6 run -e URL=http://localhost:3000/h/$TOKEN loadtest.js
+
+# afterward, delete the test endpoint (removes its rows too)
+docker compose exec db psql -U hookbox -c "delete from endpoints where token = '$TOKEN'"
+```
+
+To measure headroom instead of the spec target, swap the `options` in `loadtest.js` for a flat-out run:
+
+```js
+export const options = {
+  vus: 50,
+  duration: '30s',
+  thresholds: { http_req_duration: ['p(95)<100'] },
+};
+```
 
 ## Design decisions
 
@@ -247,6 +368,10 @@ To replay what you missed, reconnect with a lower id: `curl -N -H 'Last-Event-ID
 | **Hand-rolled in-memory rate limiter** | Zero dependencies and easy to explain. Trade-offs: counters reset on restart, are per-instance, and allow up to a 2x burst across a window boundary. A sliding window fixes the burst, and Redis fixes per-instance state. |
 | **Trimming old rows is fire-and-forget** | The sender should never wait on housekeeping. |
 | **Expiry checked on every read, plus a cleanup job** | The read-time check guarantees correctness even if the job is late. The job only reclaims space, in small batches so deletes never hold long locks. |
+| **Replay vets the address at connect time with `undici`'s custom `lookup`** | Validating a hostname and then connecting separately leaves a gap for DNS rebinding. Using the exact address that was checked closes it. |
+| **`undici.request()` instead of `fetch` for replay** | It does not follow redirects by default, and it accepts a custom connection agent. |
+| **Replay to `localhost` happens on the client** | Server-side it would hit the server itself. The CLI forwarder runs on your machine, so it can reach local services safely. |
+| **Real Postgres in integration tests, one end-to-end test** | Mocks hide index, cascade, and migration bugs. One E2E test proves the whole loop without the flakiness of many. |
 | **Plain `pg` with hand-written SQL, no ORM** | Indexes, bytea, and keyset pagination stay visible and explainable. |
 
 ## Data model
@@ -271,7 +396,7 @@ Settings live in [`server/src/config.ts`](server/src/config.ts), including every
 | `DATABASE_URL` | `postgres://hookbox:hookbox@localhost:5439/hookbox` | Postgres connection string |
 | `PUBLIC_URL` | `http://localhost:3000` | Base URL for capture links and the OAuth redirect. Use `http://localhost:5173` in development when signing in |
 | `NODE_ENV` | unset | `production` enables secure cookies |
-| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | empty | GitHub OAuth app credentials (required only for sign-in) |
+| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | empty | GitHub OAuth app credentials (required only for sign-in and replay) |
 | `ANON_CAPTURE_PER_MIN` | `60` | Capture rate for anonymous endpoints |
 | `USER_CAPTURE_PER_MIN` | `300` | Capture rate for owned endpoints |
 | `IP_FLOOD_PER_MIN` | `600` | Per-IP capture flood guard |
@@ -282,20 +407,27 @@ The rate variables exist so tests and load tests can raise them. The default dat
 
 - Everything captured is attacker-controlled input. It is stored as bytes and displayed as plain text, never HTML.
 - Anonymous endpoints are readable by anyone who has the URL. Treat the URL like a password and do not send real secrets to it. Captured payloads can contain secrets, so delete endpoints you no longer need.
+- Replay is the highest-risk feature. See [How replay works](#how-replay-works-and-why-it-is-dangerous) for the full list of SSRF defenses and what each one stops.
 - Session cookies are `httpOnly` and `SameSite=Lax`, and `Secure` in production. Only a hash of each session id is stored.
+- Replay and CLI testing use a live session cookie. Pass it with a header or environment variable instead of saving it in a file, and log out when you are done.
 - The dev database is bound to `127.0.0.1`, so it is not reachable from your network.
 - The server runs with `trustProxy: true`, so it believes the `X-Forwarded-For` header. That is correct behind a trusted reverse proxy and spoofable if the app is exposed directly, which would let a client dodge IP-based limits. Only deploy it behind a proxy you trust.
 - Rate-limit counters live in server memory. They reset on restart and are not shared between instances.
-- Never commit `.env` files, the GitHub client secret, or production database URLs. If a real secret is ever committed, revoke it first, because deleting the file does not remove it from git history.
+- Never commit `.env` files, the GitHub client secret, `cookies.txt`, or production database URLs. If a real secret is ever committed, revoke it first, because deleting the file does not remove it from git history.
 
 ## Project structure
 
 ```
 hookbox/
   docker-compose.yml              Postgres for local development
+  loadtest.js                     k6 load test
   .github/workflows/ci.yml        Typecheck, migrate, and test on every push
   server/
     migrations/001_init.sql       Schema
+    vitest.config.ts              Test configuration
+    cli/
+      listen.ts                   Forward captured requests to a local server
+      tsconfig.json               Type-checking settings for the CLI
     src/
       index.ts                    Entry point: migrate, listen, schedule cleanup
       app.ts                      Fastify app, OpenAPI docs, route registration, /healthz
@@ -307,14 +439,20 @@ hookbox/
       bus.ts                      In-process event bus feeding the live stream
       ratelimit.ts                In-memory fixed-window rate limiter
       jobs.ts                     Expired-data cleanup
+      replay.ts                   SSRF-safe outbound replay
+      replay.test.ts              SSRF validator unit tests
+      app.test.ts                 Integration tests
+      test/global-setup.ts        Applies migrations before the tests
       routes/
         endpoints.ts              Create, get, delete, and list your endpoints
         capture.ts                The public capture route
-        requests.ts               List, detail, and delete captured requests
+        requests.ts               List, detail, delete, and replay captured requests
         stream.ts                 Live Server-Sent Events feed
         auth.ts                   GitHub OAuth, /api/me, logout
   web/
     vite.config.ts                Dev proxy to the API
+    playwright.config.ts          End-to-end test configuration
+    e2e/live.spec.ts              End-to-end test
     src/
       api.ts                      Typed fetch helpers
       hooks.ts                    useLiveRequests: history plus live events, merged by id
@@ -333,7 +471,7 @@ Run in `server/`:
 | `npm start` | Run the compiled server |
 | `npm run typecheck` | Type-check without emitting files |
 | `npm run migrate` | Apply pending migrations |
-| `npm test` | Run tests (none yet) |
+| `npm test` | Run the unit and integration tests |
 
 Run in `web/`:
 
@@ -341,10 +479,11 @@ Run in `web/`:
 |---|---|
 | `npm run dev` | Start the Vite dev server on port 5173 |
 | `npm run build` | Type-check and build the production bundle |
+| `npx playwright test` | Run the end-to-end test (both dev servers must be running) |
 
 ## Continuous integration
 
-GitHub Actions runs on every push and pull request. It starts a throwaway Postgres container, installs dependencies, type-checks, applies migrations, and runs the tests. The CI database password is stored as the repository secret `CI_DB_PASSWORD`.
+GitHub Actions runs on every push and pull request. It starts a throwaway Postgres container, installs dependencies, type-checks, applies migrations, and runs the test suite. The CI database password is stored as the repository secret `CI_DB_PASSWORD`.
 
 ## Troubleshooting
 
@@ -360,6 +499,9 @@ The dev server isn't running. It holds its terminal, so use a second terminal fo
 **`{"error":"not_found"}` when sending a request**
 `$TOKEN` is empty, stale, or contains the whole URL. Shell variables do not carry over between terminals, and the token is only the part after `/h/`. Check with `echo "[$TOKEN]"`. A token also stops working if the database was wiped or the endpoint expired.
 
+**`TOKEN` comes back as `[null]` when creating an endpoint**
+You have reached the cap of 3 active anonymous endpoints per IP. Clear them with `docker compose exec db psql -U hookbox -c "delete from endpoints where owner_id is null"`.
+
 **The endpoint page shows 404s and "Reconnecting..."**
 Owned endpoints return 404 to anyone who isn't the owner, including you after logging out or in a private window. Sign in again from `http://localhost:5173`, or create a new endpoint.
 
@@ -373,10 +515,31 @@ You started the login from port 3000. Always start it from `http://localhost:517
 The client ID or secret is missing or wrong in the terminal running the server. Check with `echo $GITHUB_CLIENT_ID`.
 
 **My rate-limit test returns all `200`s**
-Owned endpoints allow 300 per minute, not 60. Test the 60 limit with an endpoint created by plain `curl` (which is anonymous). If creating one returns `null`, you've reached the 3-anonymous-endpoints-per-IP cap.
+Owned endpoints allow 300 per minute, not 60. Test the 60 limit with an endpoint created by plain `curl` (which is anonymous).
+
+**Replay returns `{"error":"not_found"}` when I'm not logged in**
+That is expected for an owned endpoint. The ownership check runs first, so a signed-out request gets `404`. The `sign_in_required` response only appears on anonymous endpoints.
+
+**Replay returns `params/id must be integer`**
+`$ID` is empty or has a hidden carriage return from Windows. Reload it with `... | tr -d '\r'` and check with `echo "[$ID]" | cat -A`.
+
+**Replay returns `400` and I can't tell why**
+Read the response body: it holds a fixed error code. For `request_failed`, add `req.log.warn({ err }, 'replay failed')` to the catch block in the replay route to see the real cause in the server log. `blocked_address` for a normal site usually means a VPN or filtering DNS is answering with a private address.
+
+**The CLI forwarder exits immediately**
+It could not open the stream. Use the latest `cli/listen.ts`, which prints the HTTP status. A `404` means the endpoint is owned, expired, or gone, so use an anonymous one.
+
+**`FST_ERR_DUPLICATED_ROUTE` on startup**
+A route was pasted twice. Search the file named in the stack trace (usually `routes/requests.ts`) for the duplicated path and delete one copy.
+
+**`k6: command not found`**
+Open a new terminal (or restart WebStorm) so it picks up the updated PATH, or use `"/c/Program Files/k6/k6.exe"`.
 
 **The live stream shows only `: ping` lines**
 The stream only pushes requests that arrive while it is connected. Send a new request while it is open, or reconnect with `-H 'Last-Event-ID: <lower id>'` to replay earlier ones. `Last-Event-ID: 0` replays nothing.
+
+**TypeScript errors in `replay.ts` about `res.body`**
+Cast the stream: `for await (const chunk of res.body as unknown as AsyncIterable<Buffer>)`.
 
 **TypeScript error `TS2802` in `web/`**
 Use `Array.from(byId.values())` instead of spreading a Map iterator, and confirm `web/tsconfig.app.json` has `"target": "ES2022"`.
@@ -397,7 +560,7 @@ The lockfile was generated on Windows and lacks Linux bindings. Delete `server/n
 - [x] GitHub authentication and ownership
 - [x] Rate limits and caps
 - [x] Background expiry cleanup
-- [ ] Replay with SSRF protection
-- [ ] Test suite and load test
+- [x] Replay with SSRF protection
+- [x] Test suite and load test
 - [ ] Observability and graceful shutdown
 - [ ] Deployment and design docs

@@ -1,0 +1,1 @@
+export const metrics = { captures: 0, rateLimited: 0 };

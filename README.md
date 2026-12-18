@@ -2,7 +2,11 @@
 
 A tiny webhook inspector. You get a unique public URL, point any service at it (Stripe, GitHub, your own code), and Hookbox records every request it receives so you can see exactly what was sent, live, in your browser. You can search it, replay it, and forward it to your own machine.
 
-> **Status: work in progress.** The product is feature complete and tested: capture, live feed, React UI, GitHub sign-in, rate limits, automatic expiry, SSRF-protected replay, an automated test suite, and a load test. Observability, graceful shutdown, and deployment are next. See the [roadmap](#roadmap).
+> **Status: v1 complete.** Capture, live feed, React UI, GitHub sign-in, rate limits, automatic expiry, SSRF-protected replay, a test suite, a load test, structured logging and metrics, graceful shutdown, and a one-container Docker deployment. See the [user guide](docs/USER_GUIDE.md) for how to use it and the [roadmap](#roadmap) for ideas beyond v1.
+
+**Live demo:** `https://<your-host>` (replace this after you deploy)
+
+![Hookbox demo](docs/demo.gif)
 
 ## Why this exists
 
@@ -18,6 +22,8 @@ Debugging a webhook integration is awkward: the sender is a third party, your ow
 - Replay a captured request to any public URL, with SSRF protection
 - A small CLI that forwards captured requests to a server on your own machine
 - Rate limits, storage caps, and automatic cleanup of expired data
+- Structured logs that never contain endpoint tokens, a `/metrics` endpoint, and graceful shutdown
+- Ships as a single Docker container that serves both the API and the web app
 
 ## Performance
 
@@ -52,6 +58,16 @@ Caveats: both runs use one anonymous endpoint, a small JSON body, a single serve
 ## Try it
 
 Prerequisites: Node.js 22+, Docker with Compose, Git, `curl`, and `jq`.
+
+### Quickest: run everything in Docker
+
+```bash
+docker compose up --build
+```
+
+Open <http://localhost:3000>. One container serves the API and the web app, and Postgres runs beside it. Stop it with Ctrl+C, or `docker compose down` if it is running in the background. GitHub sign-in is optional; to enable it, add `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, and `PUBLIC_URL=http://localhost:3000` to the `app` service and register `http://localhost:3000/auth/github/callback` as the callback URL.
+
+For day-to-day development with auto-reload, use the steps below instead. New to the tool? Read the [user guide](docs/USER_GUIDE.md).
 
 ### 1. Start the database and API
 
@@ -345,6 +361,59 @@ export const options = {
 };
 ```
 
+## Observability and operations
+
+| Feature | What it does |
+|---|---|
+| **Structured JSON logs** | Fastify's built-in pino logger. Every line carries a request id, which is also returned in the `x-request-id` response header, so a user can quote it in a bug report |
+| **Tokens never reach the logs** | Endpoint tokens are credentials that appear in URLs. The request logger replaces them, so `/h/<token>` is logged as `/h/:token` and the token after `/endpoints/` becomes `:token`. Headers, cookies, and captured bodies are never logged |
+| **`GET /healthz`** | Returns `{ "ok": true }` only if the database answers. Point your host's health check at it |
+| **`GET /metrics`** | Plain-text counters: `hookbox_captures_total`, `hookbox_rate_limited_total`, and `hookbox_sse_connections`. They live in memory and reset on restart |
+| **Graceful shutdown** | On SIGTERM or SIGINT the server stops the cleanup timer, closes the open live streams (otherwise they would block shutdown forever), lets in-flight requests finish, and closes the database pool. Browsers reconnect and catch up with `Last-Event-ID`, so a deploy loses no captures |
+| **Cleanup job** | Runs at startup and every 5 minutes, deleting expired endpoints, their requests, and expired sessions in small batches |
+
+`/metrics` is unauthenticated and exposes only counts. Do not advertise it, and restrict it at your proxy if your host allows.
+
+## Deployment
+
+Hookbox ships as one container. The production image is a multi-stage build: one stage builds the React app, one compiles the server, and the final stage contains only compiled output and production dependencies. It runs as the unprivileged `node` user, and the server serves the built web app itself, so there is no CORS to configure. Any host that runs a Dockerfile and offers managed Postgres works (Render, Railway, Fly.io, and others).
+
+1. **Provision a managed Postgres** and copy its connection string. If it requires TLS, add `?sslmode=require`.
+2. **Create a web service from this repo's `Dockerfile`**, running a single instance.
+3. **Set environment variables** through the host's secrets settings, never in a committed file:
+
+| Variable | Value |
+|---|---|
+| `DATABASE_URL` | The managed Postgres connection string |
+| `PUBLIC_URL` | Your public `https://` address |
+| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | From a **separate production** GitHub OAuth app (callback `https://<your-host>/auth/github/callback`) |
+
+`NODE_ENV=production` and `HOST=0.0.0.0` are already set in the image, and the host normally injects `PORT`. **Do not** set `ANON_CAPTURE_PER_MIN`, `USER_CAPTURE_PER_MIN`, or `IP_FLOOD_PER_MIN` in production. Those exist for load tests, and setting them would disable your rate limits.
+
+4. **Set the health check path** to `/healthz`.
+5. **Check the idle timeout.** The platform's connection timeout must be longer than the live stream's 15-second heartbeat.
+6. **Smoke test:**
+
+```bash
+BASE=https://<your-host>
+curl $BASE/healthz
+TOKEN=$(curl -s -X POST $BASE/api/endpoints | jq -r .token)
+curl -X POST "$BASE/h/$TOKEN" -d hello      # OK
+```
+
+Then open the site, create an endpoint, watch a request arrive live, and sign in.
+
+**Scaling beyond one instance.** v1 is built for a single instance. To run several: apply migrations as a one-off release step instead of at boot, guard the cleanup job with a Postgres advisory lock (`pg_try_advisory_xact_lock`), publish capture events with `pg_notify` and `LISTEN` on each instance instead of the in-process bus, and move rate-limit counters to Redis. The server must also sit behind a proxy you trust, because it believes `X-Forwarded-For`.
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [User guide](docs/USER_GUIDE.md) | How to use Hookbox: creating endpoints, connecting services, searching, replaying, forwarding, limits, and troubleshooting |
+| [Product spec](docs/spec.md) | Users, core loop, limits, and explicit non-goals |
+| [Threat model](docs/threat-model.md) | The replay and SSRF analysis |
+| [Decision records](docs/adr) | Why SSE over WebSockets, why keyset pagination, and how replay is defended |
+
 ## Design decisions
 
 | Decision | Why |
@@ -393,9 +462,11 @@ Settings live in [`server/src/config.ts`](server/src/config.ts), including every
 | Variable | Default | Purpose |
 |---|---|---|
 | `PORT` | `3000` | HTTP port |
+| `HOST` | `127.0.0.1` | Address to bind. The Docker image sets `0.0.0.0` so the container is reachable |
+| `LOG_LEVEL` | `info` | Log verbosity |
 | `DATABASE_URL` | `postgres://hookbox:hookbox@localhost:5439/hookbox` | Postgres connection string |
 | `PUBLIC_URL` | `http://localhost:3000` | Base URL for capture links and the OAuth redirect. Use `http://localhost:5173` in development when signing in |
-| `NODE_ENV` | unset | `production` enables secure cookies |
+| `NODE_ENV` | unset | `production` enables secure cookies and serves the built web app (set in the Docker image) |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | empty | GitHub OAuth app credentials (required only for sign-in and replay) |
 | `ANON_CAPTURE_PER_MIN` | `60` | Capture rate for anonymous endpoints |
 | `USER_CAPTURE_PER_MIN` | `300` | Capture rate for owned endpoints |
@@ -410,7 +481,10 @@ The rate variables exist so tests and load tests can raise them. The default dat
 - Replay is the highest-risk feature. See [How replay works](#how-replay-works-and-why-it-is-dangerous) for the full list of SSRF defenses and what each one stops.
 - Session cookies are `httpOnly` and `SameSite=Lax`, and `Secure` in production. Only a hash of each session id is stored.
 - Replay and CLI testing use a live session cookie. Pass it with a header or environment variable instead of saving it in a file, and log out when you are done.
-- The dev database is bound to `127.0.0.1`, so it is not reachable from your network.
+- The dev database and the API are bound to `127.0.0.1` by default, so neither is reachable from your network. The Docker image sets `HOST=0.0.0.0` so the container works, and `docker-compose.yml` publishes its ports on localhost only.
+- Logs never contain endpoint tokens, headers, cookies, or captured bodies.
+- `/metrics` is unauthenticated and exposes only counters. Do not advertise it.
+- The production container runs as the unprivileged `node` user.
 - The server runs with `trustProxy: true`, so it believes the `X-Forwarded-For` header. That is correct behind a trusted reverse proxy and spoofable if the app is exposed directly, which would let a client dodge IP-based limits. Only deploy it behind a proxy you trust.
 - Rate-limit counters live in server memory. They reset on restart and are not shared between instances.
 - Never commit `.env` files, the GitHub client secret, `cookies.txt`, or production database URLs. If a real secret is ever committed, revoke it first, because deleting the file does not remove it from git history.
@@ -419,7 +493,9 @@ The rate variables exist so tests and load tests can raise them. The default dat
 
 ```
 hookbox/
-  docker-compose.yml              Postgres for local development
+  Dockerfile                      Multi-stage build: web app, server, slim runtime image
+  .dockerignore                   Keeps node_modules and secrets out of the image
+  docker-compose.yml              Postgres, plus the app container
   loadtest.js                     k6 load test
   .github/workflows/ci.yml        Typecheck, migrate, and test on every push
   server/
@@ -438,6 +514,7 @@ hookbox/
       auth.ts                     Sessions and getUser()
       bus.ts                      In-process event bus feeding the live stream
       ratelimit.ts                In-memory fixed-window rate limiter
+      metrics.ts                  In-memory counters served at /metrics
       jobs.ts                     Expired-data cleanup
       replay.ts                   SSRF-safe outbound replay
       replay.test.ts              SSRF validator unit tests
@@ -458,6 +535,11 @@ hookbox/
       hooks.ts                    useLiveRequests: history plus live events, merged by id
       App.tsx                     Landing page, endpoint page, detail pane
       App.css                     Responsive, dark-mode-aware styles
+  docs/
+    USER_GUIDE.md                 How to use Hookbox
+    spec.md                       Product spec
+    threat-model.md               Replay and SSRF analysis
+    adr/                          Architecture decision records
 ```
 
 ## Scripts
@@ -481,9 +563,19 @@ Run in `web/`:
 | `npm run build` | Type-check and build the production bundle |
 | `npx playwright test` | Run the end-to-end test (both dev servers must be running) |
 
+Run from the repo root:
+
+| Command | What it does |
+|---|---|
+| `docker compose up --build` | Build and run Postgres and the app on <http://localhost:3000> |
+| `docker compose up -d db` | Start only the database for local development |
+| `docker compose stop app` | Send SIGTERM and watch the graceful shutdown |
+| `docker compose logs app` | Show the app's structured logs |
+| `docker compose down -v` | Stop everything and delete the database volume |
+
 ## Continuous integration
 
-GitHub Actions runs on every push and pull request. It starts a throwaway Postgres container, installs dependencies, type-checks, applies migrations, and runs the test suite. The CI database password is stored as the repository secret `CI_DB_PASSWORD`.
+GitHub Actions runs three jobs on every push and pull request: the **server** job starts a throwaway Postgres container, installs dependencies, type-checks, applies migrations, and runs the test suite; the **web** job builds the React app; and the **docker** job builds the production image. The CI database password is stored as the repository secret `CI_DB_PASSWORD`.
 
 ## Troubleshooting
 
@@ -547,6 +639,21 @@ Use `Array.from(byId.values())` instead of spreading a Map iterator, and confirm
 **CI fails with `Cannot find native binding` (rolldown)**
 The lockfile was generated on Windows and lacks Linux bindings. Delete `server/node_modules` and `server/package-lock.json`, run `npm install`, and commit the new lockfile.
 
+**`docker compose exec` fails with `C:/Program Files/Git/...` paths (Git Bash on Windows)**
+Git Bash rewrites Unix-style paths before running the command. Prefix the command with `MSYS_NO_PATHCONV=1`, for example `MSYS_NO_PATHCONV=1 docker compose exec app ls -la /app/public`.
+
+**The Docker app returns 404 for `/`**
+The server is not serving the web app. Confirm the static-file block is in `server/src/app.ts` before `return app;`, that `@fastify/static` is installed, and rebuild with `docker compose up -d --build` (a plain `up` reuses the old image). Check `docker compose exec app sh -c "grep -c fastifyStatic /app/dist/app.js"` prints 1 or more.
+
+**`docker compose stop app` takes about 10 seconds**
+The shutdown handler is not catching SIGTERM, so Docker force-kills the container. Check that `server/src/index.ts` has the `shutdown` function and the `SIGTERM` listener.
+
+**Port 3000 is already in use**
+A local `npm run dev` or `npm start` is still running. Stop it with Ctrl+C, or find it with `netstat -ano | grep ":3000.*LISTENING"` and end it with `taskkill //PID <id> //F`.
+
+**`/metrics` returns 404**
+You are running an older build. `npm start` runs the compiled `dist/` folder, so run `npm run build` after editing source files, or use `npm run dev`.
+
 ## Roadmap
 
 - [x] Spec and non-goals
@@ -562,5 +669,15 @@ The lockfile was generated on Windows and lacks Linux bindings. Delete `server/n
 - [x] Background expiry cleanup
 - [x] Replay with SSRF protection
 - [x] Test suite and load test
-- [ ] Observability and graceful shutdown
-- [ ] Deployment and design docs
+- [x] Observability and graceful shutdown
+- [x] Deployment and design docs
+
+### Ideas beyond v1
+
+- **Webhook signature verification:** recompute the HMAC for Stripe or GitHub payloads over the stored raw bytes and show a valid or invalid badge. This is the payoff for storing bodies as `bytea`.
+- **Schema drift alerts:** hash each endpoint's JSON key structure and flag requests whose shape changes.
+- **AI payload summaries:** send a redacted payload to an LLM API and show a plain-English explanation, with guardrails on what leaves the server.
+- **Authenticated CLI:** personal API tokens so the forwarder works for owned endpoints.
+- **Replay and endpoint management in the UI:** v1 exposes replay, endpoint deletion, and your endpoint list through the API only.
+- **Postgres full-text search** for non-ASCII bodies.
+- **Horizontal scaling:** `pg_notify` event fan-out and Redis-backed rate limits.
